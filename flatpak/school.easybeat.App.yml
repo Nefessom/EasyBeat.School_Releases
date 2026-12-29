@@ -13,7 +13,10 @@ finish-args:
   - --socket=fallback-x11
   - --socket=pulseaudio
   - --share=network
-  - --device=dri
+  # MIDI instruments are /dev/snd (ALSA sequencer), which only "all" opens; the GPU (dri) is part of it.
+  - --device=all
+  # The list of USB instruments: without udev's database Chromium shows no MIDI ports at all for a plugged-in kit.
+  - --filesystem=/run/udev:ro
   # Library: ~/Downloads/Tabs Player (getDefaultTabsStoragePath in electron/main.cjs)
   - --filesystem=xdg-download
   - --talk-name=org.freedesktop.ScreenSaver
@@ -31,13 +34,13 @@ modules:
     sources:
       # electron-builder "linux-unpacked" of the release, packed as tar.gz (see packaging/), one per processor
       - type: archive
-        url: https://github.com/Nefessom/EasyBeat.School_Releases/releases/download/v0.8.4/EasyBeat.School-0.8.4-linux-x86_64.tar.gz
-        sha256: aa6161b128c109367f68fc69b5d09f7b0ff76936e51eb01480b010c4330d6b45
+        url: https://github.com/Nefessom/EasyBeat.School_Releases/releases/download/v0.8.5/EasyBeat.School-0.8.5-linux-x86_64.tar.gz
+        sha256: c547f6530e8e325207f4351c4537f870daf24bdfbee39664f4433bf53912958c
         dest: app
         only-arches: [x86_64]
       - type: archive
-        url: https://github.com/Nefessom/EasyBeat.School_Releases/releases/download/v0.8.4/EasyBeat.School-0.8.4-linux-arm64.tar.gz
-        sha256: 012f4a959ccf32391b532717f0c52b3f58cb77a5b083002a9d512e26f2753a0d
+        url: https://github.com/Nefessom/EasyBeat.School_Releases/releases/download/v0.8.5/EasyBeat.School-0.8.5-linux-arm64.tar.gz
+        sha256: edda83ebd414496f796b1ca12b054afdb0624f874fdeb27dfdeb8d7a2651c8d1
         dest: app
         only-arches: [aarch64]
       - type: dir
