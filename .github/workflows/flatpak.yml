@@ -1,0 +1,74 @@
+# Flatpak of a release: builds it for both processors from the release's tar.gz files, tries the self-update on a real Linux and,
+# only with "publish", signs it, puts it into the source of updates (the pre-release flatpak-source) and into the release.
+# The release may still be a draft. How and when: docs/desktop-release.md in the program's repository.
+name: Flatpak
+on:
+  workflow_dispatch:
+    inputs:
+      version: { description: 'Version, e.g. 0.8.6 (its tar.gz files are in the release already)', required: true }
+      publish: { description: 'Publish (otherwise only built and tried)', type: boolean, default: false }
+permissions: { contents: write }
+concurrency: { group: flatpak }
+env:
+  VERSION: ${{ inputs.version }}
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { on: ubuntu-24.04, arch: x86_64, name: x86_64 }
+          - { on: ubuntu-24.04-arm, arch: aarch64, name: arm64 }
+    runs-on: ${{ matrix.on }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sudo apt-get update -q
+          sudo apt-get install -y -q flatpak flatpak-builder ostree gnupg dbus xdg-desktop-portal
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+      - name: Build
+        run: |
+          file=EasyBeat.School-$VERSION-linux-${{ matrix.name }}.tar.gz
+          gh release download "v$VERSION" -R "$GITHUB_REPOSITORY" -p "$file" -D flatpak
+          python3 - "$file" ${{ matrix.arch }} <<'PY'
+          import sys, yaml
+          p = 'flatpak/school.easybeat.App.yml'; m = yaml.safe_load(open(p)); src = m['modules'][0]['sources']
+          m['modules'][0]['sources'] = [{'type': 'archive', 'path': sys.argv[1], 'dest': 'app'}] + [s for s in src if s['type'] != 'archive']
+          yaml.safe_dump(m, open('flatpak/build.yml', 'w'))
+          PY
+          flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean --repo=built builddir flatpak/build.yml
+      - name: Try the self-update
+        run: flatpak/test-update.sh built
+      - run: tar -cf built-${{ matrix.arch }}.tar built
+      - uses: actions/upload-artifact@v4
+        with: { name: 'built-${{ matrix.arch }}', path: 'built-${{ matrix.arch }}.tar', retention-days: 3, compression-level: 0 }
+  publish:
+    if: inputs.publish
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+      - name: Sign and publish
+        env: { KEY: '${{ secrets.FLATPAK_GPG_KEY }}' }
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q flatpak ostree gnupg
+          for a in x86_64 aarch64; do mkdir "r-$a"; tar -xf "built-$a/built-$a.tar" -C "r-$a"; done
+          export GNUPGHOME=$RUNNER_TEMP/gpg; mkdir -m700 "$GNUPGHOME"
+          printf '%s' "$KEY" | gpg --batch --quiet --import
+          GPG_KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}'); export GPG_KEY
+          SRC=flatpak-source
+          gh release view $SRC -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create $SRC -R "$GITHUB_REPOSITORY" --prerelease --latest=false --title 'Flatpak: source of updates' --notes 'Files the program takes its updates from. Nothing to download by hand here.'
+          if gh release download $SRC -R "$GITHUB_REPOSITORY" -p easybeat-school.gpg -D was; then gpg --show-keys --with-colons was/easybeat-school.gpg | grep -q "$GPG_KEY" || { echo 'another key: installed programs would refuse the update'; exit 1; }; fi
+          flatpak/make-source.sh site out r-x86_64/built r-aarch64/built
+          gh release upload "v$VERSION" -R "$GITHUB_REPOSITORY" --clobber out/*.flatpak
+          # The pieces first, the list that names them last: nobody is sent to a file that is not there yet.
+          names() { gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SRC" --jq .id)/assets?per_page=100" --jq '.[].name'; }
+          names > have; (cd site && ls) > all
+          LIST='^(config|summary.*|easybeat-school\..*|version\.txt)$'
+          grep -Ev "$LIST" all | grep -Fxv -f have | sed 's|^|site/|' | xargs -r -n 20 gh release upload $SRC -R "$GITHUB_REPOSITORY" --clobber
+          gh release upload $SRC -R "$GITHUB_REPOSITORY" --clobber $(grep -E "$LIST" all | sed 's|^|site/|')
+          names | grep -Fxv -f all | while read -r old; do gh release delete-asset $SRC "$old" -R "$GITHUB_REPOSITORY" -y; done
