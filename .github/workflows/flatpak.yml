@@ -3,6 +3,7 @@
 # The release may still be a draft. How and when: docs/desktop-release.md in the program's repository.
 name: Flatpak
 on:
+  push: { branches: [flatpak-try] }
   workflow_dispatch:
     inputs:
       version: { description: 'Version, e.g. 0.8.6 (its tar.gz files are in the release already)', required: true }
@@ -10,11 +11,12 @@ on:
 permissions: { contents: write }
 concurrency: { group: flatpak }
 env:
-  VERSION: ${{ inputs.version }}
+  VERSION: ${{ inputs.version || '0.8.5' }}
   GH_TOKEN: ${{ github.token }}
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - { on: ubuntu-24.04, arch: x86_64, name: x86_64 }
@@ -41,12 +43,12 @@ jobs:
           PY
           flatpak-builder --user --install-deps-from=flathub --disable-rofiles-fuse --force-clean --repo=built builddir flatpak/build.yml
       - name: Try the self-update
-        run: flatpak/test-update.sh built
+        run: flatpak/test-update.sh built flatpak/flatpakPortal.cjs
       - run: tar -cf built-${{ matrix.arch }}.tar built
       - uses: actions/upload-artifact@v4
         with: { name: 'built-${{ matrix.arch }}', path: 'built-${{ matrix.arch }}.tar', retention-days: 3, compression-level: 0 }
   publish:
-    if: inputs.publish
+    if: false
     needs: build
     runs-on: ubuntu-24.04
     steps:
