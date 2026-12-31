@@ -1,5 +1,5 @@
 # Flatpak of a release: builds it for both processors from the release's tar.gz files, tries the self-update on a real Linux and,
-# only with "publish", signs it, puts it into the source of updates (the pre-release flatpak-source) and into the release.
+# only with "publish", signs it, puts it into the source of updates (the pre-releases flatpak-source and flatpak-objects-*) and into the release.
 # The release may still be a draft. How and when: docs/desktop-release.md in the program's repository.
 name: Flatpak
 on:
@@ -47,30 +47,35 @@ jobs:
       - run: tar -cf built-${{ matrix.arch }}.tar built
       - uses: actions/upload-artifact@v4
         with: { name: 'built-${{ matrix.arch }}', path: 'built-${{ matrix.arch }}.tar', retention-days: 3, compression-level: 0 }
-  publish:
-    if: false
+  source:
     needs: build
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-      - name: Sign and publish
-        env: { KEY: '${{ secrets.FLATPAK_GPG_KEY }}' }
+      - name: Make the source; sign and publish it, if asked
+        env: { KEY: '${{ inputs.publish && secrets.FLATPAK_GPG_KEY || '''' }}', PUBLISH: '${{ inputs.publish }}' }
         run: |
           sudo apt-get update -q && sudo apt-get install -y -q flatpak ostree gnupg
           for a in x86_64 aarch64; do mkdir "r-$a"; tar -xf "built-$a/built-$a.tar" -C "r-$a"; done
           export GNUPGHOME=$RUNNER_TEMP/gpg; mkdir -m700 "$GNUPGHOME"
-          printf '%s' "$KEY" | gpg --batch --quiet --import
+          if [ "$PUBLISH" = true ]; then printf '%s' "$KEY" | gpg --batch --quiet --import; else gpg --batch --quiet --passphrase '' --quick-gen-key 'EasyBeat test' ed25519 sign never; fi
           GPG_KEY=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/{print $10; exit}'); export GPG_KEY
-          SRC=flatpak-source
-          gh release view $SRC -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create $SRC -R "$GITHUB_REPOSITORY" --prerelease --latest=false --title 'Flatpak: source of updates' --notes 'Files the program takes its updates from. Nothing to download by hand here.'
-          if gh release download $SRC -R "$GITHUB_REPOSITORY" -p easybeat-school.gpg -D was; then gpg --show-keys --with-colons was/easybeat-school.gpg | grep -q "$GPG_KEY" || { echo 'another key: installed programs would refuse the update'; exit 1; }; fi
-          flatpak/make-source.sh site out r-x86_64/built r-aarch64/built
-          gh release upload "v$VERSION" -R "$GITHUB_REPOSITORY" --clobber out/*.flatpak
-          # The pieces first, the list that names them last: nobody is sent to a file that is not there yet.
-          names() { gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SRC" --jq .id)/assets?per_page=100" --jq '.[].name'; }
-          names > have; (cd site && ls) > all
-          LIST='^(config|summary.*|easybeat-school\..*|version\.txt)$'
-          grep -Ev "$LIST" all | grep -Fxv -f have | sed 's|^|site/|' | xargs -r -n 20 gh release upload $SRC -R "$GITHUB_REPOSITORY" --clobber
-          gh release upload $SRC -R "$GITHUB_REPOSITORY" --clobber $(grep -E "$LIST" all | sed 's|^|site/|')
-          names | grep -Fxv -f all | while read -r old; do gh release delete-asset $SRC "$old" -R "$GITHUB_REPOSITORY" -y; done
+          make() { flatpak/make-source.sh site out r-x86_64/built r-aarch64/built; }
+          if [ "$PUBLISH" != true ]; then make; echo 'only tried, nothing published'; exit 0; fi
+          export GH_REPO=$GITHUB_REPOSITORY
+          for r in flatpak-source flatpak-objects-0 flatpak-objects-1; do
+            gh release view $r >/dev/null 2>&1 || gh release create $r --prerelease --latest=false --title "Flatpak: $r" --notes 'Files the program takes its updates from. Nothing to download by hand here.'
+          done
+          if gh release download flatpak-source -p easybeat-school.gpg -D was; then gpg --show-keys --with-colons was/easybeat-school.gpg | grep -q "$GPG_KEY" || { echo 'another key: installed programs would refuse the update'; exit 1; }; fi
+          make
+          gh release upload "v$VERSION" --clobber out/*.flatpak
+          names() { gh api --paginate "repos/$GH_REPO/releases/$(gh api "repos/$GH_REPO/releases/tags/$1" --jq .id)/assets?per_page=100" --jq '.[].name'; }
+          # The pieces first, the lists that name them last: nobody is sent to a file that is not there yet.
+          for r in flatpak-objects-0 flatpak-objects-1; do
+            names $r > have; (cd site/$r && ls) | { grep -Fxv -f have || true; } | sed "s|^|site/$r/|" | xargs -r -n 20 gh release upload $r --clobber
+          done
+          gh release upload flatpak-source --clobber site/flatpak-source/*
+          for r in flatpak-source flatpak-objects-0 flatpak-objects-1; do
+            ls site/$r > all; { names $r | grep -Fxv -f all || true; } | while read -r old; do gh release delete-asset $r "$old" -y; done
+          done

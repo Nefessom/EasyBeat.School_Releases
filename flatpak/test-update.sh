@@ -19,15 +19,16 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path
         if p.startswith('/files/'):
-            f = os.path.join(sys.argv[1], 'site', os.path.basename(p))
+            f = os.path.join(sys.argv[1], 'site', *p.split('/')[-2:])
             if not os.path.isfile(f): self.send_error(404); return
             self.send_response(200); self.send_header('Content-Length', str(os.path.getsize(f))); self.end_headers()
             with open(f, 'rb') as d:
                 while b := d.read(1 << 20): self.wfile.write(b)
             return
-        m = re.fullmatch(r'/repo/objects/([0-9a-f]{2})/([0-9a-f]+\.[a-z0-9]+)', p) or re.fullmatch(r'/repo/summaries/([^/]+)()', p) or re.fullmatch(r'/(?:repo/)?([^/]+)()', p)
-        if not m: self.send_error(404); return
-        self.send_response(307); self.send_header('Location', '/files/' + '-'.join(x for x in m.groups() if x)); self.send_header('Content-Length', '0'); self.end_headers()
+        o = re.fullmatch(r'/repo/objects/([0-9a-f]{2})/([0-9a-f]+\.[a-z0-9]+)', p); m = re.fullmatch(r'/(?:repo/(?:summaries/)?)?([^/]+)', p)
+        if not o and not m: self.send_error(404); return
+        to = f"flatpak-objects-{0 if o[1] < '8' else 1}/{o[1]}-{o[2]}" if o else f'flatpak-source/{m[1]}'
+        self.send_response(307); self.send_header('Location', '/files/' + to); self.send_header('Content-Length', '0'); self.end_headers()
     do_HEAD = do_GET
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(('127.0.0.1', 8765), H).serve_forever()
@@ -43,6 +44,8 @@ flatpak install --user -y "$T"/out/*.flatpak; first=$(commit); [ "$first" = "$(s
 
 echo '--- 2. a new version comes out'
 ostree checkout --repo="$BUILT" --user-mode "$REF" "$T/new"; echo new > "$T/new/files/eb-new-version"
+# There is no screen here: the new version, when started, leaves a mark instead of a window.
+printf '#!/bin/sh\n[ -L /var/data/eb-lock ] && echo too-early > /var/data/eb-started || cp /app/eb-new-version /var/data/eb-started\n' > "$T/new/files/bin/easybeat-school"
 flatpak build-export --update-appstream "$T/built2" "$T/new" master
 rm -rf "$T/site"; "$HERE/make-source.sh" "$T/site" "$T/out" "$T/built2"; second=$(source_commit); [ "$first" != "$second" ]
 
@@ -52,14 +55,20 @@ mkdir "$T/x"; its=/app/easybeat/resources/app.asar/electron/flatpakPortal.cjs
 if [ -n "$PORTAL" ]; then cp "$PORTAL" "$T/x/portal.cjs"; its=$T/x/portal.cjs; fi
 cat > "$T/x/go.cjs" <<JS
 const p = require('$its'); const seen = [];
-p.updateSelf({ onProgress: (x) => seen.push(x) }).then((ok) => { console.log('updated', ok, 'progress', seen.length); process.exit(ok ? 0 : 1); }, (e) => { console.log('ERROR', e.message); process.exit(1); });
+p.updateSelf({ onProgress: (x) => seen.push(x) }).then((ok) => { console.log('updated', ok, 'progress', seen.length); if (!ok) process.exit(1);
+  require('fs').symlinkSync('open', '/var/data/eb-lock'); setTimeout(() => { require('fs').unlinkSync('/var/data/eb-lock'); process.exit(0); }, 3000); // "still open" for 3 s
+  return p.startLatest({ lock: '/var/data/eb-lock' }); }, (e) => { console.log('ERROR', e.message); process.exit(1); });
 JS
 inside() { flatpak run --user --filesystem="$T/x" --env=ELECTRON_RUN_AS_NODE=1 --command=/app/easybeat/easybeat-school.bin "$APP" "$@"; }
+mark=$HOME/.var/app/$APP/data/eb-started; rm -f "$mark"
 inside "$T/x/go.cjs"; [ "$(commit)" = "$second" ]
+for _ in $(seq 20); do [ -e "$mark" ] && break; sleep 1; done; echo "started: $(cat "$mark")"; [ "$(cat "$mark")" = new ]
 if inside "$T/x/go.cjs"; then echo 'nothing newer must be "false"'; exit 1; fi
 flatpak run --user --command=test "$APP" -e /app/eb-new-version
 
 echo '--- 4. the command from the window, over a program installed without a source'
 flatpak uninstall --user -y "$APP"; flatpak build-bundle "$BUILT" "$T/old.flatpak" "$APP" master; flatpak install --user -y "$T/old.flatpak"
-flatpak install -y --reinstall --user --from "$SOURCE_URL/easybeat-school.flatpakref"; [ "$(commit)" = "$second" ]
+flatpak remote-add --if-not-exists --user easybeat-school "$SOURCE_URL/easybeat-school.flatpakrepo" && flatpak install -y --reinstall --user easybeat-school $APP; [ "$(commit)" = "$second" ]
+echo '--- 5. a first install from the source'
+flatpak uninstall --user -y "$APP"; flatpak remote-delete --user --force easybeat-school; flatpak install -y --user --from "$SOURCE_URL/easybeat-school.flatpakref"; [ "$(commit)" = "$second" ]
 echo 'ALL PASS'
